@@ -62,8 +62,8 @@ def should_skip_beacon(install_id: str) -> bool:
 
 def get_events_24h() -> int:
     from sentry.models.organization import Organization
-
-    organization_ids = list(Organization.objects.all().values_list("id", flat=True))
+    
+    organization_ids = Organization.objects.all().values_list("id", flat=True).iterator()
     end = timezone.now()
     sum_events = 0
     for organization_id in organization_ids:

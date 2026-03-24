@@ -7,7 +7,7 @@ from email.headerregistry import Address
 from functools import reduce
 from typing import Any
 
-from django.db.models import Q
+from django.db.models import Count, Q, OuterRef, Subquery, CharField
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.request import Request
@@ -23,6 +23,9 @@ from sentry.constants import ObjectStatus
 from sentry.integrations.base import IntegrationFeatures
 from sentry.integrations.services.integration import integration_service
 from sentry.integrations.types import IntegrationProviderSlug
+from sentry.models.commit import Commit
+from sentry.models.repository import Repository
+from sentry.models.organizationmember import OrganizationMember
 from sentry.models.commitauthor import CommitAuthor
 from sentry.models.organization import Organization
 
@@ -69,61 +72,54 @@ def _get_missing_organization_members(
     shared_domain: str | None,
 ) -> list[Any]:
     org_id = organization.id
-    domain_query = ""
+    thirty_days_ago = timezone.now() - timedelta(days=30)
+
+    # 1. Filtramos los repositorios válidos
+    repo_ids = Repository.objects.filter(
+        organization_id=org_id,
+        provider="integrations:" + provider,
+        integration_id__in=integration_ids
+    ).values_list("id", flat=True)
+
+    # 2. Obtenemos los emails de los miembros actuales para excluirlos (Upper case)
+    existing_emails = OrganizationMember.objects.filter(
+        organization_id=org_id
+    ).extra(
+        select={'upper_email': 'UPPER(COALESCE(email, user_email))'}
+    ).values_list('upper_email', flat=True)
+
+    # 3. Construimos el QuerySet base de CommitAuthor
+    queryset = CommitAuthor.objects.filter(
+        organization_id=org_id,
+        commit__organization_id=org_id,
+        commit__date_added__gte=thirty_days_ago,
+        commit__repository_id__in=repo_ids
+    ).exclude(
+        external_id__isnull=True
+    ).annotate(
+        commit__count=Count("commit")
+    )
+
+    # 4. Filtros de email (Lógica de dominios)
     if shared_domain:
-        domain_query = "AND (UPPER(sentry_commitauthor.email::text) LIKE UPPER(%(shared_domain)s))"
+        queryset = queryset.filter(email__icontains=shared_domain)
     else:
         for filtered_email in FILTERED_EMAILS:
-            domain_query += (
-                f"AND (UPPER(sentry_commitauthor.email::text) NOT LIKE UPPER('{filtered_email}')) "
-            )
+            # Quitamos los '%%' del inicio para usar el lookup de Django
+            clean_domain = filtered_email.replace("%%", "")
+            queryset = queryset.exclude(email__iendswith=clean_domain)
 
-    date_added = (timezone.now() - timedelta(days=30)).strftime("%Y-%m-%d, %H:%M:%S")
+    # 5. Filtros finales (No emails con '+', no miembros existentes)
+    queryset = queryset.exclude(email__contains="+")
+    
+    # Excluir si el email (en mayúsculas) ya existe en la organización
+    # Nota: Usamos extra porque Sentry usa un esquema de DB que a veces requiere SQL manual para UPPER en filtros complejos
+    queryset = queryset.extra(
+        where=['UPPER(sentry_commitauthor.email::text) NOT IN (SELECT UPPER(COALESCE(email, user_email)) FROM sentry_organizationmember WHERE organization_id = %s)'],
+        params=[org_id]
+    )
 
-    query = """
-        SELECT sentry_commitauthor.id, sentry_commitauthor.organization_id, sentry_commitauthor.name, sentry_commitauthor.email, sentry_commitauthor.external_id, COUNT(sentry_commit.id) AS commit__count FROM sentry_commitauthor
-        INNER JOIN (
-            select * from sentry_commit
-            WHERE sentry_commit.organization_id = %(org_id)s
-            AND date_added >= %(date_added)s
-            order by date_added desc limit 1000
-        ) as sentry_commit ON sentry_commitauthor.id = sentry_commit.author_id
-
-        WHERE sentry_commit.repository_id IN
-        (
-            select id
-            from sentry_repository
-            where provider = %(provider)s
-            and organization_id = %(org_id)s
-            and integration_id in %(integration_ids)s
-        )
-        AND sentry_commit.author_id IN
-            (select id from sentry_commitauthor
-                WHERE sentry_commitauthor.organization_id = %(org_id)s
-                AND NOT (
-                    (UPPER(sentry_commitauthor.email::text) IN (select coalesce(UPPER(email), UPPER(user_email)) from sentry_organizationmember where organization_id = %(org_id)s and (email is not null or user_email is not null)
-                )
-        OR sentry_commitauthor.external_id IS NULL))
-    """
-    query += domain_query
-    query += """
-        AND NOT (UPPER(sentry_commitauthor.email::text) LIKE UPPER('%%+%%'))
-        )
-
-        GROUP BY sentry_commitauthor.id ORDER BY commit__count DESC limit 50"""
-
-    param_dict: dict[str, Any] = {
-        "org_id": org_id,
-        "date_added": date_added,
-        "provider": "integrations:" + provider,
-        "integration_ids": tuple(integration_ids),
-    }
-
-    if shared_domain:
-        param_dict["shared_domain"] = f"%{shared_domain}"
-
-    return list(CommitAuthor.objects.raw(query, param_dict))
-
+    return list(queryset.order_by("-commit__count")[:50])
 
 def _get_shared_email_domain(organization: Organization) -> str | None:
     # if a member has user_email=None, then they have yet to accept an invite

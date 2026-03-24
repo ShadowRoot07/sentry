@@ -124,8 +124,23 @@ class OrganizationSamplingProjectRatesEndpoint(OrganizationEndpoint):
         projects = self.get_projects(request, organization, project_ids=project_ids)
 
         rate_by_project = {d["id"]: round(d["sampleRate"], 4) for d in serializer.data}
-        with transaction.atomic(router.db_for_write(ProjectOption)):
-            for project in projects:
-                project.update_option(OPTION_KEY, rate_by_project[project.id])
+        
+        # Preparamos la lista de objetos para la base de datos
+        options_to_update = [
+            ProjectOption(
+                project=project, 
+                key=OPTION_KEY, 
+                value=rate_by_project[project.id]
+            )
+            for project in projects
+        ]
+
+        # Ejecutamos una sola Query SQL masiva (Bulk)
+        ProjectOption.objects.bulk_create(
+            options_to_update,
+            update_conflicts=True,
+            update_fields=["value"],
+            unique_fields=["project", "key"],
+        )
 
         return Response(serialize(projects, request.user, GetSerializer()), status=200)
